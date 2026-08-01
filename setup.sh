@@ -1,250 +1,344 @@
 bash <<'BLCKSWAN'
 set -Eeuo pipefail
 
-LOG="/tmp/blckswan-rtl8912au-setup.log"
+LOG="/tmp/blckswan-realtek-wifi.log"
 exec > >(tee -a "$LOG") 2>&1
 
 ok()   { printf '\n\033[1;32m[✓]\033[0m %s\n' "$*"; }
 info() { printf '\n\033[1;36m[→]\033[0m %s\n' "$*"; }
+warn() { printf '\n\033[1;33m[!]\033[0m %s\n' "$*"; }
 die()  { printf '\n\033[1;31m[✗]\033[0m %s\n' "$*" >&2; exit 1; }
 
-echo '╭────────────────────────────────────────────╮'
-echo '│ BLCKSWAN RTL8912AU MONITOR MODE INSTALLER  │'
-echo '│ 0bda:8912 · rtw89_8922au · Debian          │'
-echo '╰────────────────────────────────────────────╯'
-echo
-echo 'Task 1: sjekk maskinvare og kjerne'
-echo 'Task 2: installer verktøy og byggeverktøy'
-echo 'Task 3: bygg RTL8912AU-driver med DKMS'
-echo 'Task 4: installer firmware og last driver'
-echo 'Task 5: aktiver blckmon og test injection'
+echo '╭──────────────────────────────────────────────╮'
+echo '│ BLCKSWAN REALTEK MONITOR DRIVER STACK        │'
+echo '│ rtw89 + lwfinger/rtw88 + Aircrack-ng         │'
+echo '╰──────────────────────────────────────────────╯'
 
 sudo -v
 
-info "Kontrollerer USB-adapter"
+info "Kontrollerer adapter og Linux-kjerne"
+
 lsusb -d 0bda:8912 >/dev/null ||
-    die "Fant ikke 0bda:8912. Koble inn adapteren og kjør blokken igjen."
+    warn "0bda:8912 er ikke koblet til akkurat nå."
 
-KERNEL_FULL="$(uname -r)"
-KERNEL_BASE="${KERNEL_FULL%%-*}"
+KERNEL="$(uname -r)"
+KERNEL_VERSION="${KERNEL%%-*}"
 
-dpkg --compare-versions "$KERNEL_BASE" ge 6.6 ||
-    die "Kjerne $KERNEL_FULL er for gammel. rtw89-driveren krever minst 6.6."
+dpkg --compare-versions "$KERNEL_VERSION" ge 6.6 ||
+    die "rtw89 krever Linux 6.6 eller nyere. Aktiv kjerne: $KERNEL"
 
-ok "Fant Realtek 0bda:8912 på Linux $KERNEL_FULL"
+info "Installerer byggeverktøy og Wi-Fi-verktøy"
 
-info "Installerer nødvendige Debian-pakker"
 sudo apt-get update
 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    git ca-certificates build-essential dkms \
+    git \
+    ca-certificates \
+    build-essential \
+    dkms \
     "linux-headers-$(uname -r)" \
-    libelf-dev bc \
-    iw rfkill aircrack-ng usbutils ethtool mokutil
+    libelf-dev \
+    bc \
+    iw \
+    rfkill \
+    aircrack-ng \
+    usbutils \
+    usb-modeswitch \
+    ethtool \
+    mokutil
 
-rfkill unblock wifi || true
-sudo iw reg set NO || true
+mkdir -p "$HOME/.local/src"
 
-SRC="$HOME/.local/src/rtw89"
-mkdir -p "$(dirname "$SRC")"
+clone_or_update() {
+    local url="$1"
+    local directory="$2"
 
-info "Henter oppdatert rtw89-driver"
-if [[ -d "$SRC/.git" ]]; then
-    git -C "$SRC" fetch --depth=1 origin main
-    git -C "$SRC" reset --hard origin/main
-else
-    rm -rf "$SRC"
-    git clone --depth=1 https://github.com/morrownr/rtw89.git "$SRC"
-fi
+    if [[ -d "$directory/.git" ]]; then
+        git -C "$directory" fetch --prune
+        git -C "$directory" reset --hard "origin/$(git -C "$directory" remote show origin |
+            awk '/HEAD branch/ {print $NF}')"
+    else
+        rm -rf "$directory"
+        git clone "$url" "$directory"
+    fi
+}
 
-cd "$SRC"
+install_dkms_repo() {
+    local directory="$1"
+    local conf_file="$2"
 
-info "Fjerner eventuelle gamle, kolliderende rtw89-varianter"
+    cd "$directory"
+
+    local package version
+    package="$(awk -F'"' '/^PACKAGE_NAME=/{print $2; exit}' dkms.conf)"
+    version="$(awk -F'"' '/^PACKAGE_VERSION=/{print $2; exit}' dkms.conf)"
+
+    [[ -n "$package" && -n "$version" ]] ||
+        die "Kunne ikke lese DKMS-data fra $directory/dkms.conf"
+
+    info "Installerer $package/$version"
+
+    sudo dkms remove "$package/$version" --all >/dev/null 2>&1 || true
+    sudo dkms install "$PWD"
+
+    if make -n install_fw >/dev/null 2>&1; then
+        sudo make install_fw
+    fi
+
+    if [[ -f "$conf_file" ]]; then
+        sudo install -m 0644 "$conf_file" \
+            "/etc/modprobe.d/$(basename "$conf_file")"
+    fi
+}
+
+RTW89="$HOME/.local/src/rtw89"
+RTW88="$HOME/.local/src/rtw88"
+
+info "Henter morrownr/rtw89 for 0bda:8912"
+
+clone_or_update \
+    "https://github.com/morrownr/rtw89.git" \
+    "$RTW89"
+
+cd "$RTW89"
+
+info "Rydder gamle eller kolliderende rtw89-drivere"
 sudo make cleanup_target_system || true
 
-PKG="$(awk -F'"' '/PACKAGE_NAME/{print $2; exit}' dkms.conf)"
-VER="$(awk -F'"' '/PACKAGE_VERSION/{print $2; exit}' dkms.conf)"
+install_dkms_repo "$RTW89" "$RTW89/rtw89.conf"
 
-[[ -n "$PKG" && -n "$VER" ]] ||
-    die "Kunne ikke lese DKMS-versjonen fra dkms.conf."
+info "Henter lwfinger/rtw88 som ekstra Realtek-driverpakke"
 
-sudo dkms remove "$PKG/$VER" --all >/dev/null 2>&1 || true
+clone_or_update \
+    "https://github.com/lwfinger/rtw88.git" \
+    "$RTW88"
 
-info "Bygger og installerer $PKG/$VER"
-sudo dkms install "$PWD"
-sudo make install_fw
-sudo install -m 0644 rtw89.conf /etc/modprobe.d/rtw89.conf
+install_dkms_repo "$RTW88" "$RTW88/rtw88.conf"
+
 sudo depmod -a
+sudo rfkill unblock wifi || true
+sudo iw reg set NO || true
 
-MOD="$(
-    find "/lib/modules/$(uname -r)" -type f \
-        \( -name 'rtw89_8922au_git.ko*' -o -name 'rtw89_8922au.ko*' \) \
-        -printf '%f\n' 2>/dev/null |
-    sed 's/\.ko.*//' |
-    head -n1
-)"
+info "Laster driveren for 0bda:8912"
 
-[[ -n "$MOD" ]] ||
-    die "Fant ikke ferdigbygget 8922AU-kjernemodul."
+sudo modprobe -r rtw89_8922au_git >/dev/null 2>&1 || true
+sudo modprobe -r rtw89_usb_git     >/dev/null 2>&1 || true
+sudo modprobe -r rtw89_8922a_git   >/dev/null 2>&1 || true
+sudo modprobe -r rtw89_core_git    >/dev/null 2>&1 || true
 
-info "Laster kjernemodulen $MOD"
-if ! sudo modprobe "$MOD"; then
+if ! sudo modprobe rtw89_8922au_git; then
+    echo
+    warn "Kjernemodulen kunne ikke lastes."
+
     if mokutil --sb-state 2>/dev/null | grep -qi enabled; then
         echo
-        echo "Secure Boot blokkerer trolig DKMS-modulen."
-        echo "Importer nøkkelen, restart manuelt og kjør blokken igjen:"
+        echo "Secure Boot er aktivert."
+        echo "Importer DKMS-nøkkelen:"
         echo
         echo "  sudo mokutil --import /var/lib/dkms/mok.pub"
         echo
+        echo "Start deretter maskinen på nytt og godkjenn nøkkelen i MOK-menyen."
     fi
+
     exit 1
 fi
 
 sudo udevadm trigger --subsystem-match=usb --action=add || true
 sudo udevadm settle --timeout=15 || true
 
-info "Lager monitor mode-kommandoer"
+info "Installerer blckmon-verktøy"
 
-sudo tee /usr/local/sbin/blckmon-on >/dev/null <<'MONON'
+sudo tee /usr/local/sbin/blckmon-on >/dev/null <<'MONITOR_ON'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-[[ $EUID -eq 0 ]] || {
-    echo "Kjør med sudo: sudo blckmon-on"
+[[ "$EUID" -eq 0 ]] || {
+    echo "Bruk: sudo blckmon-on [kanal]"
     exit 1
 }
 
-CHANNEL="${CHANNEL:-6}"
-MON="blckmon"
-STATE="/run/blckmon.original"
+CHANNEL="${1:-${CHANNEL:-6}}"
+MONITOR="blckmon"
+STATE="/run/blckmon.state"
 
-iw dev "$MON" info >/dev/null 2>&1 && {
-    echo "$MON er allerede aktiv:"
-    iw dev "$MON" info
+if iw dev "$MONITOR" info >/dev/null 2>&1; then
+    iw dev "$MONITOR" set channel "$CHANNEL"
+    echo "blckmon var allerede aktiv. Kanal satt til $CHANNEL."
+    iw dev "$MONITOR" info
     exit 0
-}
+fi
 
-IFACE=""
+PREFERRED=""
+FALLBACK=""
 
-while read -r candidate; do
-    DRIVER="$(
-        ethtool -i "$candidate" 2>/dev/null |
+while read -r iface; do
+    driver="$(
+        ethtool -i "$iface" 2>/dev/null |
         awk '$1 == "driver:" {print $2}'
     )"
 
-    case "$DRIVER" in
-        rtw89_8922au|rtw89_8922au_git)
-            IFACE="$candidate"
+    case "$driver" in
+        rtw89_8922au_git|rtw89_8922au)
+            PREFERRED="$iface"
             break
+            ;;
+
+        rtw89_*u_git|rtw89_*u|rtw_*)
+            [[ -z "$FALLBACK" ]] && FALLBACK="$iface"
             ;;
     esac
 done < <(iw dev | awk '$1 == "Interface" {print $2}')
 
+IFACE="${PREFERRED:-$FALLBACK}"
+
 [[ -n "$IFACE" ]] || {
-    echo "Fant ingen nettverksinterface med rtw89_8922au."
-    echo "Trekk ut og sett inn USB-adapteren, og prøv igjen."
+    echo "Fant ingen støttet Realtek USB Wi-Fi-adapter."
+    echo
+    iw dev || true
+    lsusb || true
     exit 1
 }
 
-printf '%s\n' "$IFACE" > "$STATE"
+DRIVER="$(
+    ethtool -i "$IFACE" 2>/dev/null |
+    awk '$1 == "driver:" {print $2}'
+)"
 
-command -v nmcli >/dev/null 2>&1 &&
-    nmcli device set "$IFACE" managed no >/dev/null 2>&1 || true
-
-systemctl stop "wpa_supplicant@${IFACE}.service" >/dev/null 2>&1 || true
+printf 'interface=%q\n' "$IFACE" > "$STATE"
+printf 'driver=%q\n' "$DRIVER" >> "$STATE"
 
 rfkill unblock wifi || true
 iw reg set NO || true
 
+if command -v nmcli >/dev/null 2>&1; then
+    nmcli device disconnect "$IFACE" >/dev/null 2>&1 || true
+    nmcli device set "$IFACE" managed no >/dev/null 2>&1 || true
+fi
+
+systemctl stop "wpa_supplicant@${IFACE}.service" \
+    >/dev/null 2>&1 || true
+
 ip link set "$IFACE" down
 iw dev "$IFACE" set type monitor
-ip link set "$IFACE" name "$MON"
-ip link set "$MON" up
+ip link set "$IFACE" name "$MONITOR"
+ip link set "$MONITOR" up
 
-if ! iw dev "$MON" set channel "$CHANNEL" 2>/dev/null; then
-    echo "Kunne ikke velge kanal $CHANNEL. Monitor mode er likevel aktiv."
+if ! iw dev "$MONITOR" set channel "$CHANNEL"; then
+    echo "Monitor mode er aktiv, men kanal $CHANNEL kunne ikke velges."
 fi
 
 echo
-echo "Monitor mode aktiv:"
-iw dev "$MON" info
-MONON
+echo "Monitor mode aktivert:"
+echo "  Interface : $MONITOR"
+echo "  Driver    : $DRIVER"
+echo "  Kanal     : $CHANNEL"
+echo
 
-sudo tee /usr/local/sbin/blckmon-off >/dev/null <<'MONOFF'
+iw dev "$MONITOR" info
+MONITOR_ON
+
+sudo tee /usr/local/sbin/blckmon-off >/dev/null <<'MONITOR_OFF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-[[ $EUID -eq 0 ]] || {
-    echo "Kjør med sudo: sudo blckmon-off"
+[[ "$EUID" -eq 0 ]] || {
+    echo "Bruk: sudo blckmon-off"
     exit 1
 }
 
-MON="blckmon"
-STATE="/run/blckmon.original"
+MONITOR="blckmon"
+STATE="/run/blckmon.state"
 
-iw dev "$MON" info >/dev/null 2>&1 || {
-    echo "$MON finnes ikke. Ingenting å slå av."
+if ! iw dev "$MONITOR" info >/dev/null 2>&1; then
+    echo "blckmon er ikke aktiv."
     exit 0
-}
+fi
 
-ORIGINAL="$(cat "$STATE" 2>/dev/null || printf 'wlan8912')"
+ORIGINAL="wlan-realtek"
 
-ip link set "$MON" down
-iw dev "$MON" set type managed
-ip link set "$MON" name "$ORIGINAL"
+if [[ -f "$STATE" ]]; then
+    # Filen opprettes lokalt av blckmon-on.
+    source "$STATE"
+    ORIGINAL="${interface:-$ORIGINAL}"
+fi
+
+ip link set "$MONITOR" down
+iw dev "$MONITOR" set type managed
+ip link set "$MONITOR" name "$ORIGINAL"
 ip link set "$ORIGINAL" up
 
-command -v nmcli >/dev/null 2>&1 && {
+if command -v nmcli >/dev/null 2>&1; then
     nmcli device set "$ORIGINAL" managed yes >/dev/null 2>&1 || true
     nmcli device connect "$ORIGINAL" >/dev/null 2>&1 || true
-}
+fi
 
 rm -f "$STATE"
 
-echo "Managed mode gjenopprettet som: $ORIGINAL"
-MONOFF
+echo "Monitor mode avsluttet."
+echo "Adapteren heter igjen: $ORIGINAL"
+MONITOR_OFF
 
-sudo chmod 0755 /usr/local/sbin/blckmon-on \
-                /usr/local/sbin/blckmon-off
+sudo tee /usr/local/sbin/blckmon-test >/dev/null <<'MONITOR_TEST'
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
-info "Aktiverer monitor mode på kanal 6"
-sudo /usr/local/sbin/blckmon-on
+[[ "$EUID" -eq 0 ]] || {
+    echo "Bruk: sudo blckmon-test"
+    exit 1
+}
 
+iw dev blckmon info >/dev/null 2>&1 || {
+    echo "blckmon er ikke aktiv."
+    echo "Start først med: sudo blckmon-on 6"
+    exit 1
+}
+
+echo "Kjører Aircrack-ng sin standard injection-test."
+echo "Bruk bare mot nett du eier eller har tillatelse til å teste."
 echo
-echo '──────────────────────────────────────────────'
-echo ' DRIVER'
-echo '──────────────────────────────────────────────'
-modinfo "$MOD" | grep -E '^(filename|version|description):' || true
-echo
-sudo ethtool -i blckmon || true
 
-echo
-echo '──────────────────────────────────────────────'
-echo ' PACKET-INJECTION TEST'
-echo '──────────────────────────────────────────────'
-echo "Sender bare Aircrack-ng sin innebygde test på valgt kanal."
-echo
+timeout 40s aireplay-ng --test blckmon
+MONITOR_TEST
 
-set +e
-sudo timeout 30s aireplay-ng --test blckmon
-TEST_RC=$?
-set -e
+sudo tee /usr/local/sbin/blckmon-status >/dev/null <<'MONITOR_STATUS'
+#!/usr/bin/env bash
 
-echo
-if [[ $TEST_RC -eq 0 ]]; then
-    ok "Injection-test fullført uten feil."
-else
-    echo "[!] Testen ga kode $TEST_RC."
-    echo "    Det betyr ikke nødvendigvis at injection mangler."
-    echo "    Det kan ganske enkelt mangle et aksesspunkt på kanal 6."
-fi
+echo "USB:"
+lsusb | grep -Ei 'realtek|0bda:' || true
 
 echo
-echo 'Kommandoer:'
-echo '  sudo blckmon-on'
-echo '  sudo env CHANNEL=36 blckmon-on'
-echo '  sudo airodump-ng blckmon'
-echo '  sudo aireplay-ng --test blckmon'
-echo '  sudo blckmon-off'
+echo "Trådløse interface:"
+iw dev 2>/dev/null || true
+
 echo
-echo "Logg: $LOG"
+echo "Lastede Realtek-moduler:"
+lsmod | grep -E '^(rtw|mac80211|cfg80211)' || true
+
+echo
+echo "DKMS:"
+dkms status | grep -E 'rtw88|rtw89' || true
+MONITOR_STATUS
+
+sudo chmod 0755 \
+    /usr/local/sbin/blckmon-on \
+    /usr/local/sbin/blckmon-off \
+    /usr/local/sbin/blckmon-test \
+    /usr/local/sbin/blckmon-status
+
+echo
+ok "rtw89 og rtw88 er installert."
+echo
+echo "Din 0bda:8912 bruker:"
+echo "  rtw89_8922au_git"
+echo
+echo "Daglig bruk:"
+echo "  sudo blckmon-on 6"
+echo "  sudo airodump-ng blckmon"
+echo "  sudo blckmon-test"
+echo "  sudo blckmon-off"
+echo
+echo "Status:"
+echo "  sudo blckmon-status"
+echo
+echo "Logg:"
+echo "  $LOG"
 BLCKSWAN
